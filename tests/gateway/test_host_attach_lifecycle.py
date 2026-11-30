@@ -193,13 +193,13 @@ def test_replace_starts_beside_a_standalone_owner_it_does_not_belong_to(tmp_path
     assert signalled == [], "--replace must not target a standalone owner that does not serve this profile"
 
 
-def test_replace_still_targets_an_owner_whose_served_set_is_not_known_yet(tmp_path, monkeypatch, owner_pid):
+def test_replace_still_targets_our_home_owner_whose_served_set_is_not_known_yet(tmp_path, monkeypatch, owner_pid):
     """Boot race: the claim-time record carries no served set until the owner's channel answers.
     ``--replace`` must keep its authority over that owner rather than fall into the attach path
     and stand down; the per-target ownership guard still decides whether it may be signalled."""
     owner_home = tmp_path / "root"
     _publish(owner_pid, owner_home, ())  # record only: no identify answer, served set unknown
-    decision = host_attach.decide(owner_home / "profiles" / "other", replace=True)
+    decision = host_attach.decide(owner_home, replace=True)
     assert decision.outcome == host_attach.REPLACE_HOST
     assert decision.owner is not None and decision.owner.pid == owner_pid
 

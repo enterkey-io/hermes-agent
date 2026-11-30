@@ -11,9 +11,9 @@ Five outcomes, in order:
 * ``RESCAN``→ATTACH — it does not serve it yet: ask it to reconcile ``profiles/`` now (control
   socket ``rescan-profiles``) and attach once the answer includes us.
 * ``REPLACE_HOST`` — ``--replace`` targets the host process when it serves this profile, whichever
-  home launched it. An owner that has not published its served set yet is targeted too, but the
-  ownership guard (``run._replace_target_belongs_to_other_profile``) can then only prove it from
-  THIS home's pid record, so from another home the replace is refused (exit 1).
+  home launched it. An owner that has not published its served set can only be targeted from
+  that same home. Other homes wait for its live identity or return a transient refusal: targeting
+  an unidentified neighbour fails ownership verification and can strand a supervised fleet.
 * ``REFUSE``       — a live MULTIPLEXING gateway exists and cannot be made to serve this profile.
   Never start a second one silently.
 * ``START``        — no live owner, or the owner answers ``multiplex: False``: it is another
@@ -375,11 +375,15 @@ def decide(our_home: Path, *, replace: bool = False) -> HostAttachDecision:
         return HostAttachDecision(START, "")
     if gateway is None or gateway.pid == os.getpid() or launched_by_other_tenant(gateway.home, our_home):
         return standalone_attach_decision(our_home, None) or HostAttachDecision(START, "")
-    if replace and (gateway.serves(profile) or not gateway.served_known):
+    from gateway.status import _same_hermes_home
+
+    if replace and (gateway.serves(profile) or (
+            not gateway.served_known and _same_hermes_home(gateway.home, our_home))):
         # An owner known not to serve us is another profile's gateway: replacing it is always refused
         # (_replace_target_belongs_to_other_profile fails closed) and the gateway exits, so on a
         # one-process-per-profile fleet, whose generated units all carry --replace, every unit but
-        # the lock holder respawn-storms. Such an owner takes the non-replace path below instead.
+        # the lock holder respawn-storms. An unidentified owner from another home must first
+        # publish its live served set; only its own home can prove replacement authority before then.
         return HostAttachDecision(REPLACE_HOST, "", gateway)
     if gateway.served_known:
         standalone = standalone_attach_decision(our_home, gateway)
@@ -394,6 +398,8 @@ def decide(our_home: Path, *, replace: bool = False) -> HostAttachDecision:
         if waited is None:
             return HostAttachDecision(START, "")
         gateway = waited
+        if replace and gateway.serves(profile):
+            return HostAttachDecision(REPLACE_HOST, "", gateway)
         standalone = standalone_attach_decision(our_home, gateway)
         if standalone is not None:
             return standalone
