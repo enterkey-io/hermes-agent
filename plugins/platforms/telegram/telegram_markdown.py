@@ -405,7 +405,11 @@ def to_markdown_v2(content: str) -> str:
     text = re.sub(r'(?m)^\*\*(?=>{1,3} )', _EXPANDABLE_QUOTE, text)
     # 5) Bold **text** and *italic* resolve together so nested emphasis survives; unmatched
     # markers stay literal (bullet lists rely on that); 6) Strikethrough; 7) Spoiler kept as-is.
+    # Olares: underscore emphasis (__bold__, _italic_) must not consume identifiers, escaped
+    # text, or code and links already protected behind placeholders.
+    text = re.sub(r'(?<![\w\\_])__(?![_\s])([^\n]*?)(?<![\s\\_])__(?![\w_])', _ph_wrap('*', '*'), text)
     text = _resolve_emphasis(text, _ph, _escape_mdv2)
+    text = re.sub(r'(?<![\w\\_])_(?![_\s])([^\n]*?)(?<![\s\\_])_(?![\w_])', _ph_wrap('_', '_'), text)
     text = re.sub(r'~~(.+?)~~', _ph_wrap('~', '~'), text)
     text = re.sub(r'\|\|(.+?)\|\|', _ph_wrap('||', '||'), text)
     # 9) Blockquotes: protect leading > from escaping; expandable quotes (**> starts, || ends the block's LAST line).
