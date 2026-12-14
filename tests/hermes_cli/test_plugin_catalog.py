@@ -34,6 +34,24 @@ def test_shipped_catalog_entries_are_all_valid_and_pinned():
 
 
 
+def test_unchanged_catalog_files_are_parsed_once_and_a_changed_file_again(tmp_path, monkeypatch):
+    """A multiplexed gateway loads the catalog once per served profile at boot: an unchanged file is
+    not re-parsed, every call still gets fresh entries, and an edited file is read again."""
+    (tmp_path / "a.yaml").write_text(yaml.safe_dump(_entry("alpha")))
+    (tmp_path / "b.yaml").write_text(yaml.safe_dump(_entry("beta")))
+    parsed = []
+    real = yaml.safe_load
+    monkeypatch.setattr(pc.yaml, "safe_load", lambda text: parsed.append(text) or real(text))
+    first = pc.load_catalog(tmp_path)
+    second = pc.load_catalog(tmp_path)
+    assert [e.name for e in second] == ["alpha", "beta"] and len(parsed) == 2
+    assert first[0] is not second[0]
+    second[0].description = "changed by a caller"
+    assert pc.load_catalog(tmp_path)[0].description == "d"
+    (tmp_path / "b.yaml").write_text(yaml.safe_dump(_entry("beta", description="a longer description")))
+    assert pc.load_catalog(tmp_path)[1].description == "a longer description" and len(parsed) == 3
+
+
 def test_verified_tier_survives_load_and_unknown_tier_is_rejected(tmp_path):
     """``tier`` is official/verified/community (Nous-granted badges); anything else skips the entry."""
     (tmp_path / "a.yaml").write_text(yaml.safe_dump(_entry("vendor", tier="verified")))
