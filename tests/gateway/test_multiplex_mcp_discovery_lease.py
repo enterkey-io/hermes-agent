@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import logging
 import re
 import threading
@@ -41,7 +43,7 @@ async def test_multiplex_mcp_discovery_reports_per_profile_startup_lease(
 ) -> None:
     """Every multiplexed profile renews the startup-watchdog lease before its discovery runs,
     using the honest bound derived from mcp_tool's pass ceiling + lock-wait budget."""
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
 
     homes = [
@@ -65,7 +67,7 @@ async def test_multiplex_mcp_discovery_reports_per_profile_startup_lease(
     monkeypatch.setattr(sw, "report_startup_progress", fake_report)
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", fake_discover)
 
-    await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+    await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
 
     expected_lease = _expected_per_profile_lease_s()
     assert 0 < expected_lease <= sw._MAX_LEASE_S
@@ -81,7 +83,7 @@ async def test_multiplex_mcp_discovery_logs_start_and_finish_with_elapsed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Each multiplexed profile emits INFO start and finish lines (with elapsed seconds)."""
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
 
     homes = [("default", tmp_path / "default"), ("ops", tmp_path / "ops")]
@@ -92,7 +94,7 @@ async def test_multiplex_mcp_discovery_logs_start_and_finish_with_elapsed(
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", list)
 
     with caplog.at_level(logging.INFO, logger="gateway.run"):
-        await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+        await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
 
     info_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.INFO]
     assert len(info_messages) == 4
@@ -109,7 +111,7 @@ async def test_multiplex_mcp_discovery_failure_warns_and_continues_subsequent_pr
 ) -> None:
     """A failing profile logs a WARNING (no finish INFO) and does not block subsequent profiles
     from receiving their startup-watchdog lease and running discovery."""
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
 
     homes = [("broken", tmp_path / "broken"), ("healthy", tmp_path / "healthy")]
@@ -134,7 +136,7 @@ async def test_multiplex_mcp_discovery_failure_warns_and_continues_subsequent_pr
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", fake_discover)
 
     with caplog.at_level(logging.INFO, logger="gateway.run"):
-        await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+        await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
 
     expected_lease = _expected_per_profile_lease_s()
     assert leases == [
@@ -157,13 +159,13 @@ async def test_multiplex_mcp_discovery_runs_profiles_concurrently_within_the_bou
 ) -> None:
     """Profiles discover at the same time (boot no longer grows serially with every served profile),
     never more at once than the bound, each under its own profile home."""
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
 
     homes = [(name, tmp_path / name) for name in ("default", "alpha", "beta", "gamma")]
     for _name, home in homes:
         home.mkdir()
-    monkeypatch.setattr(gateway_run, "_GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY", 2)
+    monkeypatch.setattr(run_bootstrap, "_GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY", 2)
     pair = threading.Barrier(2, timeout=5)  # a serial sweep would never reach the second party
     lock = threading.Lock()
     active = peak = 0
@@ -176,15 +178,18 @@ async def test_multiplex_mcp_discovery_runs_profiles_concurrently_within_the_bou
             peak = max(peak, active)
             seen.append(get_hermes_home().name)
         pair.wait()
-        time.sleep(0.05)
         with lock:
             active -= 1
         return []
 
     monkeypatch.setattr("hermes_cli.profiles.profiles_to_serve", lambda multiplex: homes)
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", fake_discover)
+    # A slot must mean a running pass: with a one-worker default executor, passes that shared it
+    # would queue after their leases were renewed (and here never meet at the barrier).
+    starved = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(starved)
 
-    await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+    await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
 
     assert sorted(seen) == ["alpha", "beta", "default", "gamma"]
     assert peak == 2
@@ -276,10 +281,10 @@ async def test_multiplex_mcp_discovery_keeps_armed_watchdog_alive_across_slow_pr
     """Reproduces #160479: with zero CPU progress and N serial I/O-bound profiles exceeding the
     watchdog deadline, per-profile leases keep the armed watchdog from firing. The fake clock adds
     each pass's time in turn, so this runs one profile at a time (the worst case for the lease)."""
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
 
-    monkeypatch.setattr(gateway_run, "_GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY", 1)
+    monkeypatch.setattr(run_bootstrap, "_GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY", 1)
 
     homes = [(f"p{i}", tmp_path / f"p{i}") for i in range(3)]
     for _name, home in homes:
@@ -331,7 +336,7 @@ async def test_multiplex_mcp_discovery_keeps_armed_watchdog_alive_across_slow_pr
 
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", slow_discover)
     try:
-        await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+        await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
         assert not fired.is_set(), "watchdog fired during active multiplex MCP discovery"
         with handle._state_lock:
             assert handle._lease_count == 3
@@ -347,7 +352,7 @@ async def test_multiplex_mcp_discovery_empty_config_runs_cleanly_without_stackin
 ) -> None:
     """Profiles with no configured mcp_servers return immediately from discover_mcp_tools without
     acquiring the discovery lock and without cumulatively stacking the watchdog lease."""
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_config as _mcp_config
     from tools import mcp_tool_discovery as _mcp_discovery
 
@@ -370,7 +375,7 @@ async def test_multiplex_mcp_discovery_empty_config_runs_cleanly_without_stackin
     handle = arm_startup_watchdog(timeout_s=60.0)
     assert handle is not None
     try:
-        await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+        await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
         assert lock_calls == 0
         with handle._state_lock:
             remaining = handle._lease_until - time.monotonic()
@@ -387,6 +392,7 @@ async def test_single_profile_mcp_discovery_preserves_existing_behavior(
 ) -> None:
     """Single-profile mode keeps the direct unscoped call with no multiplex loop or profile lease."""
     import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
 
     discovered: list[str] = []
@@ -401,7 +407,7 @@ async def test_single_profile_mcp_discovery_preserves_existing_behavior(
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", lambda: discovered.append("called") or [])
 
     with caplog.at_level(logging.INFO, logger="gateway.run"):
-        await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=False))
+        await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=False))
 
     assert discovered == ["called"]
     assert leases == []
