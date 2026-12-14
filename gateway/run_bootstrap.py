@@ -1,11 +1,14 @@
 """Process startup phases; diagnostics remain in the gateway facade."""
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import importlib
 import logging
 import sys
 import threading
 import time
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Optional
 
@@ -790,11 +793,60 @@ async def _start_gateway_listener_and_runner(
     return await _start_gateway_run_runner(runner, _signal_initiated_shutdown), ws_preload, _unclean_exit
 
 
+# Multiplexed profiles whose startup MCP discovery runs at once (each pass also bounds its own connects).
+_GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY = 8
+
+
+async def _discover_gateway_mcp_tools(config: object) -> None:
+    """Run startup MCP discovery with interactive OAuth suppressed (unattended gateways cannot
+    complete browser OAuth). Single-profile gateways keep the unscoped call; under multiplex, run
+    once per served profile in its ``_profile_runtime_scope`` (#95518), renewing a startup-watchdog
+    progress lease and logging start/end per profile (#160479)."""
+    from gateway.run import _multiplex_profile_homes, _profile_runtime_scope
+    from hermes_startup_watchdog import report_startup_progress
+    from tools.mcp_oauth import suppress_interactive_oauth
+    from tools.mcp_tool_common import _core as _mcp_core
+    from tools.mcp_tool_discovery import discover_mcp_tools
+    loop = asyncio.get_running_loop()
+    with suppress_interactive_oauth():
+        if not getattr(config, "multiplex_profiles", False):
+            await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
+            return
+        lease_s = float(_mcp_core._MCP_DISCOVERY_PASS_MAX_SEC
+                        + _mcp_core._MCP_DISCOVERY_LOCK_MAX_RETRIES * _mcp_core._MCP_DISCOVERY_LOCK_RETRY_DELAY_S)
+        # Profiles discover concurrently, a bounded number at a time: each pass is keyed, locked and
+        # registered under its own profile scope (the scope is a contextvar, and every gathered task runs
+        # in its own context copy), and a serial sweep made boot time grow with every served profile.
+        # The pool is sized to the bound, so a pass holding a slot is running, never queued behind the
+        # default executor, and the lease renewed as it takes the slot covers the whole pass.
+        bound = _GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY
+        slots = asyncio.Semaphore(bound)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=bound, thread_name_prefix="mcp-discovery")
+
+        async def discover_profile(profile_name: str, profile_home: Path) -> None:
+            async with slots:
+                report_startup_progress(lease_s, phase=f"mcp_discovery:{profile_name}")
+                started = time.monotonic()
+                logger.info("MCP tool discovery starting for profile '%s'", profile_name)
+                try:
+                    with _profile_runtime_scope(Path(profile_home)):
+                        await loop.run_in_executor(pool, copy_context().run, discover_mcp_tools)
+                except Exception:
+                    logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)
+                else:
+                    logger.info("MCP tool discovery finished for profile '%s' in %.2fs", profile_name, time.monotonic() - started)
+
+        try:
+            await asyncio.gather(*(discover_profile(name, home) for name, home in _multiplex_profile_homes(config)))
+        finally:
+            pool.shutdown(wait=False)
+
+
 async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) -> Optional[bool]:
     """MCP discovery, then ``runner.start()``. Returns the exit verdict when the process must end
     before running mode (start failed, clean exit, aborted startup); None to continue into cron."""
-    from gateway.run import (_discover_gateway_mcp_tools, _resolve_gateway_exit_verdict,
-                             _shutdown_gateway_health_export, _shutdown_mcp_servers_nonblocking)
+    from gateway.run import (_resolve_gateway_exit_verdict, _shutdown_gateway_health_export,
+                             _shutdown_mcp_servers_nonblocking)
     # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
     try:
         # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a

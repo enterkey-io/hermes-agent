@@ -19,7 +19,7 @@ from hermes_constants import get_hermes_home, hermes_home_key
 async def test_gateway_boot_discovers_mcp_under_every_profile_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
 
     homes = [("default", tmp_path / "default"), ("worker", tmp_path / "worker")]
@@ -37,7 +37,7 @@ async def test_gateway_boot_discovers_mcp_under_every_profile_home(
     )
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", fake_discover)
 
-    await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+    await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
 
     # Ran once per profile, under that profile's home, off the loop thread.
     assert [home for home, _ in seen] == [home for _, home in homes]

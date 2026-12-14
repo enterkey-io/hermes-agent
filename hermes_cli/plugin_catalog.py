@@ -212,12 +212,30 @@ def entry_from_mapping(data: Any, label: str) -> Optional[PluginCatalogEntry]:
     )
 
 
+# Parsed catalog files by path: ``(st_mtime_ns, st_size, data)``. A multiplexed gateway reads the whole
+# in-tree catalog (thousands of files) once per served profile while it starts; re-parsing every file
+# each time dominated startup. A changed file (new mtime or size) is parsed again. Callers only read
+# the returned mapping (``entry_from_mapping`` builds fresh entries), so sharing it is safe.
+_parsed_yaml: Dict[str, tuple[int, int, Any]] = {}
+
+
 def _read_yaml(path: Path) -> Any:
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+        stat = path.stat()
+    except OSError:
+        stat = None
+    if stat is not None:
+        cached = _parsed_yaml.get(str(path))
+        if cached is not None and cached[:2] == (stat.st_mtime_ns, stat.st_size):
+            return cached[2]
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
     except Exception as exc:
         logger.warning("Plugin catalog: failed to read %s: %s", path, exc)
         return None
+    if stat is not None:
+        _parsed_yaml[str(path)] = (stat.st_mtime_ns, stat.st_size, data)
+    return data
 
 
 def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:

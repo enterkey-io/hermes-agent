@@ -12,14 +12,14 @@ from gateway.config import GatewayConfig
 
 @pytest.mark.asyncio
 async def test_gateway_startup_discovery_suppresses_interactive_oauth(monkeypatch):
-    import gateway.run as gateway_run
+    from gateway import run_bootstrap
     from tools import mcp_tool_discovery as _mcp_discovery
     from tools.mcp_oauth import _is_interactive, force_interactive_oauth
 
     seen: list = []
     monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", lambda: seen.append(_is_interactive()) or [])
     with force_interactive_oauth():  # even a "forced interactive" parent context is overridden
-        await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=False))
+        await run_bootstrap._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=False))
     assert seen == [False]
 
 
