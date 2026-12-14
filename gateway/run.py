@@ -65,6 +65,8 @@ _TELEGRAM_INITIAL_CONNECT_TIMEOUT_SECS_DEFAULT = 45.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 # Size of the separate pool for best-effort session HOUSEKEEPING; why it is separate: _run_housekeeping_in_executor.
 _HOUSEKEEPING_MAX_WORKERS = 4
+# Multiplexed profiles whose startup MCP discovery runs at once (each pass also bounds its own connects).
+_GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY = 8
 
 # End reasons meaning the USER deliberately closed this thread. Shared by _classify_completion_target and
 # _resolve_async_delegation_session so they never disagree (else a "delivered" reason is acked, then lost).
@@ -1864,17 +1866,26 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
             return
         lease_s = float(_mcp_core._MCP_DISCOVERY_PASS_MAX_SEC
                         + _mcp_core._MCP_DISCOVERY_LOCK_MAX_RETRIES * _mcp_core._MCP_DISCOVERY_LOCK_RETRY_DELAY_S)
-        for profile_name, profile_home in _multiplex_profile_homes(config):
-            report_startup_progress(lease_s, phase=f"mcp_discovery:{profile_name}")
-            started = time.monotonic()
-            logger.info("MCP tool discovery starting for profile '%s'", profile_name)
-            try:
-                with _profile_runtime_scope(Path(profile_home)):
-                    await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            except Exception:
-                logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)
-            else:
-                logger.info("MCP tool discovery finished for profile '%s' in %.2fs", profile_name, time.monotonic() - started)
+        # Profiles discover concurrently, a bounded number at a time: each pass is keyed, locked and
+        # registered under its own profile scope (the scope is a contextvar, and every gathered task runs
+        # in its own context copy), and a serial sweep made boot time grow with every served profile.
+        # A lease is renewed as each profile STARTS, so no running pass outlives its lease.
+        slots = asyncio.Semaphore(_GATEWAY_MCP_DISCOVERY_PROFILE_CONCURRENCY)
+
+        async def discover_profile(profile_name: str, profile_home: Path) -> None:
+            async with slots:
+                report_startup_progress(lease_s, phase=f"mcp_discovery:{profile_name}")
+                started = time.monotonic()
+                logger.info("MCP tool discovery starting for profile '%s'", profile_name)
+                try:
+                    with _profile_runtime_scope(Path(profile_home)):
+                        await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
+                except Exception:
+                    logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)
+                else:
+                    logger.info("MCP tool discovery finished for profile '%s' in %.2fs", profile_name, time.monotonic() - started)
+
+        await asyncio.gather(*(discover_profile(name, home) for name, home in _multiplex_profile_homes(config)))
 
 
 def _platform_has_bot_credential(platform: "Platform", platform_config: "PlatformConfig") -> bool:
